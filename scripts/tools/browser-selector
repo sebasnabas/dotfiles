@@ -1,0 +1,305 @@
+#!/usr/bin/env bash
+# Open http(s) links in a browser chosen by host rules, or by a picker dialog.
+#
+# Based on https://github.com/blackfyre/browser-selector, reworked so the URL is
+# never evaluated as code, never logged, and is escaped before it reaches the
+# dialog's Pango markup.
+#
+# Rules live in ${XDG_CONFIG_HOME:-~/.config}/browser-selector/rules, one
+# "<host-glob> <desktop-id>" per line. The first rule whose glob matches the
+# link's host and whose browser is installed opens the link without a dialog.
+# Otherwise a zenity picker opens, and the pick is remembered in
+# ${XDG_STATE_HOME:-~/.local/state}/browser-selector/last_browser.
+
+# Bash 5.2+ turns "&" in ${var//pat/rep} into the match, which breaks markup escaping
+shopt -u patsub_replacement 2> /dev/null
+
+RULES_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/browser-selector/rules"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/browser-selector"
+LAST_FILE="$STATE_DIR/last_browser"
+MAX_DOMAIN_LENGTH=50
+MAX_LINK_LENGTH=80
+
+# Known browser desktop ids and their display info
+declare -A BROWSER_INFO=(
+    ["firefox"]="🦊 Firefox|Mozilla Firefox web browser"
+    ["firefox-esr"]="🦊 Firefox ESR|Mozilla Firefox Extended Support Release"
+    ["org.mozilla.firefox"]="🦊 Firefox|Mozilla Firefox web browser (Flatpak)"
+    ["google-chrome"]="🟢 Chrome|Google Chrome web browser"
+    ["com.google.Chrome"]="🟢 Chrome|Google Chrome web browser (Flatpak)"
+    ["chromium-browser"]="🔵 Chromium|Open-source web browser"
+    ["chromium"]="🔵 Chromium|Open-source web browser"
+    ["org.chromium.Chromium"]="🔵 Chromium|Open-source web browser (Flatpak)"
+    ["vivaldi-stable"]="🔥 Vivaldi|Fast, customizable browser"
+    ["vivaldi"]="🔥 Vivaldi|Fast, customizable browser"
+    ["com.vivaldi.Vivaldi"]="🔥 Vivaldi|Fast, customizable browser (Flatpak)"
+    ["opera"]="🔴 Opera|Feature-rich web browser"
+    ["com.opera.Opera"]="🔴 Opera|Feature-rich web browser (Flatpak)"
+    ["brave-browser"]="🦁 Brave|Privacy-focused web browser"
+    ["com.brave.Browser"]="🦁 Brave|Privacy-focused web browser (Flatpak)"
+    ["microsoft-edge"]="🔷 Edge|Microsoft Edge web browser"
+    ["com.microsoft.Edge"]="🔷 Edge|Microsoft Edge web browser (Flatpak)"
+    ["app.zen_browser.zen"]="🧘 Zen|Minimal Firefox-based browser"
+    ["librewolf"]="🐺 LibreWolf|Privacy-focused Firefox fork"
+    ["io.gitlab.librewolf-community"]="🐺 LibreWolf|Privacy-focused Firefox fork (Flatpak)"
+    ["waterfox-g4"]="🌊 Waterfox|Privacy-focused Firefox fork"
+    ["epiphany"]="🌐 Web|GNOME Web browser"
+    ["org.gnome.Epiphany"]="🌐 Web|GNOME Web browser (Flatpak)"
+    ["konqueror"]="🐉 Konqueror|KDE web browser"
+    ["org.kde.konqueror"]="🐉 Konqueror|KDE web browser (Flatpak)"
+    ["falkon"]="🦅 Falkon|Lightweight Qt web browser"
+    ["org.kde.falkon"]="🦅 Falkon|Lightweight Qt web browser (Flatpak)"
+    ["qutebrowser"]="⌨️ qutebrowser|Keyboard-driven web browser"
+    ["org.qutebrowser.qutebrowser"]="⌨️ qutebrowser|Keyboard-driven web browser (Flatpak)"
+    ["surf"]="🏄 Surf|Simple web browser"
+    ["midori"]="🌸 Midori|Lightweight web browser"
+    ["org.midori_browser.Midori"]="🌸 Midori|Lightweight web browser (Flatpak)"
+    ["dillo"]="🐛 Dillo|Very lightweight web browser"
+    ["netsurf-gtk"]="🌐 NetSurf|Lightweight web browser"
+    ["org.netsurf.NetSurf"]="🌐 NetSurf|Lightweight web browser (Flatpak)"
+)
+
+# Create desktop file for the browser selector
+create_desktop_file() {
+    local desktop_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    local desktop_file="$desktop_dir/browser-selector.desktop"
+    local script_path
+    script_path=$(readlink -f "$0")
+
+    # xdg-settings cannot parse a quoted Exec path, so quote only when the path needs it
+    local exec_path="$script_path"
+    [[ "$script_path" == *[!A-Za-z0-9/._-]* ]] && exec_path="\"$script_path\""
+
+    mkdir -p "$desktop_dir"
+
+    # Only claim web links, not local HTML or other file types
+    cat > "$desktop_file" << EOF
+[Desktop Entry]
+Type=Application
+Name=Browser Selector
+GenericName=Web Browser
+Comment=Choose a browser for each link you open
+Exec=$exec_path %u
+Icon=web-browser
+Terminal=false
+StartupNotify=true
+Categories=Network;WebBrowser;
+MimeType=x-scheme-handler/http;x-scheme-handler/https;
+EOF
+
+    # Without a refreshed cache, xdg-mime and xdg-settings do not see the new handler
+    command -v update-desktop-database &> /dev/null && update-desktop-database "$desktop_dir"
+
+    echo "Desktop file created at: $desktop_file" >&2
+}
+
+# Create the desktop file and register it as default browser
+set_as_default_browser() {
+    create_desktop_file
+
+    if ! command -v xdg-settings &> /dev/null; then
+        echo "xdg-settings not found. Please set as default browser manually." >&2
+        return 1
+    fi
+
+    if xdg-settings set default-web-browser browser-selector.desktop; then
+        echo "Set as default browser." >&2
+    else
+        echo "Failed to set as default browser with xdg-settings." >&2
+    fi
+
+    local protocol
+    for protocol in http https; do
+        if xdg-mime default browser-selector.desktop "x-scheme-handler/$protocol"; then
+            echo "Set as handler for $protocol links." >&2
+        else
+            echo "Failed to set as handler for $protocol links." >&2
+        fi
+    done
+}
+
+# Print the desktop ids of known browsers installed in any XDG data dir, sorted
+installed_browsers() {
+    local -a data_dirs
+    local dir id
+    IFS=: read -ra data_dirs <<< "${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+    for dir in "${data_dirs[@]}"; do
+        for id in "${!BROWSER_INFO[@]}"; do
+            if [[ -f "$dir/applications/$id.desktop" ]]; then
+                printf '%s\n' "$id"
+            fi
+        done
+    done | sort -u
+}
+
+# Succeed if the given desktop id is in the INSTALLED list
+is_installed() {
+    local id
+    for id in "${INSTALLED[@]}"; do
+        [[ "$id" == "$1" ]] && return 0
+    done
+    return 1
+}
+
+# Print the lowercase host of a URL, without userinfo or port
+url_host() {
+    local host="${1#*://}"
+    # Mirror browsers (WHATWG URL): drop tabs and newlines, skip leading slashes, treat "\" like "/"
+    host="${host//[$'\t\n\r']/}"
+    host="${host#"${host%%[!/\\]*}"}"
+    # Cut the path first, so an "@" in the path cannot hide the real host
+    host="${host%%[/\\?#]*}"
+    host="${host##*@}"
+    # Keep bracketed IPv6 literals intact, otherwise drop the port
+    if [[ "$host" == \[*\]* ]]; then
+        host="${host%%]*}]"
+    else
+        host="${host%:*}"
+    fi
+    printf '%s\n' "${host,,}"
+}
+
+# Print the browser of the first rule matching the host with an installed browser
+rule_browser() {
+    local host="$1" glob id
+    [[ -r "$RULES_FILE" ]] || return 1
+    while read -r glob id _; do
+        [[ -z "$glob" || "$glob" == \#* ]] && continue
+        id="${id%$'\r'}"
+        # shellcheck disable=SC2053 # the rule is a glob, so the right side stays unquoted
+        if [[ "$host" == ${glob,,} ]] && is_installed "$id"; then
+            printf '%s\n' "$id"
+            return 0
+        fi
+    done < "$RULES_FILE"
+    return 1
+}
+
+# Escape text for Pango markup; zenity also expands backslash escapes like \074 afterwards
+markup_escape() {
+    local text="${1//\\/\\\\}"
+    text="${text//&/&amp;}"
+    text="${text//</&lt;}"
+    printf '%s' "${text//>/&gt;}"
+}
+
+# Shorten text to a maximum length, marking the cut with "..."
+truncate_text() {
+    if [[ ${#1} -gt $2 ]]; then
+        printf '%s...' "${1:0:$2}"
+    else
+        printf '%s' "$1"
+    fi
+}
+
+# Shorten text from the left, keeping the end (for hosts, the registered domain)
+truncate_start() {
+    if [[ ${#1} -gt $2 ]]; then
+        printf '...%s' "${1: -$2}"
+    else
+        printf '%s' "$1"
+    fi
+}
+
+# Show the picker and print the chosen desktop id; fail if cancelled
+pick_browser() {
+    local link="$1" host="$2" last="" id info state
+    local -a rows=()
+
+    # Preselect the last pick if still installed, otherwise the first browser
+    [[ -r "$LAST_FILE" ]] && last=$(< "$LAST_FILE")
+    is_installed "$last" || last="${INSTALLED[0]}"
+    for id in "${INSTALLED[@]}"; do
+        info="${BROWSER_INFO[$id]}"
+        state=FALSE
+        [[ "$id" == "$last" ]] && state=TRUE
+        rows+=("$state" "${info%%|*}" "$id" "${info##*|}")
+    done
+
+    # Truncate before escaping, so an entity is never cut in half
+    local text
+    text="<big><b>Choose your browser</b></big>\n\n<b>URL:</b> <i>$(markup_escape "$(truncate_start "$host" "$MAX_DOMAIN_LENGTH")")</i>"
+    text+="\n<small>$(markup_escape "$(truncate_text "$link" "$MAX_LINK_LENGTH")")</small>"
+
+    zenity --list \
+      --title="🌐 Browser Selector" \
+      --text="$text" \
+      --radiolist \
+      --column="" \
+      --column="Browser" \
+      --column="ID" \
+      --column="Description" \
+      --width=700 \
+      --height=500 \
+      --ok-label="✅ Open" \
+      --cancel-label="❌ Cancel" \
+      --hide-column=3 \
+      --print-column=3 \
+      "${rows[@]}"
+}
+
+# Show an error dialog and exit with failure
+die() {
+    zenity --error --title="Browser Selector" --width=350 --text="$1"
+    exit 1
+}
+
+case "${1:-}" in
+    --install)
+        create_desktop_file
+        exit 0
+        ;;
+    --set-default)
+        set_as_default_browser
+        exit
+        ;;
+    --help|-h)
+        cat << EOF
+Browser Selector - Choose which browser to use for each link
+
+Usage:
+  $0 [OPTION] [URL]
+
+Options:
+  --install        Create desktop file to set as default browser
+  --set-default    Create desktop file AND set as default browser
+  --help, -h       Show this help message
+
+Rules (first match wins, matched against the link's host):
+  $RULES_FILE
+  Format: <host-glob> <desktop-id>, e.g. "*.teams.microsoft.com com.google.Chrome"
+
+Last picked browser:
+  $LAST_FILE
+EOF
+        exit 0
+        ;;
+    "")
+        die "<b>No URL provided.</b>\n\nRun <tt>browser-selector --help</tt> for usage."
+        ;;
+esac
+
+LINK="$1"
+
+# Only web links; this also rejects arguments that look like command-line flags
+case "${LINK,,}" in
+    http://*|https://*) ;;
+    *) die "<b>Browser Selector only opens http and https links.</b>" ;;
+esac
+
+mapfile -t INSTALLED < <(installed_browsers)
+[[ ${#INSTALLED[@]} -gt 0 ]] || die "<b>No supported browsers found!</b>\n\nPlease install a web browser first."
+
+command -v gtk-launch &> /dev/null || die "<b>gtk-launch is not installed.</b>"
+
+HOST=$(url_host "$LINK")
+
+# A matching rule opens the link directly, without the picker
+if ! BROWSER=$(rule_browser "$HOST"); then
+    BROWSER=$(pick_browser "$LINK" "$HOST") || exit 0
+    is_installed "$BROWSER" || exit 0
+    mkdir -p "$STATE_DIR"
+    printf '%s\n' "$BROWSER" > "$LAST_FILE"
+fi
+
+gtk-launch "$BROWSER" "$LINK" || die "<b>Could not launch $BROWSER.</b>"

@@ -1,0 +1,10 @@
+# Rules for ~/.scripts/tools/browser-selector.
+# One "<host-glob> <desktop-id>" per line, matched against the link's host.
+# The first rule whose browser is installed wins. No match opens the picker.
+# Use "*.example.com" for subdomains: "*example.com" would also match "badexample.com".
+
+# Microsoft Teams
+teams.microsoft.com       com.google.Chrome
+*.teams.microsoft.com     com.google.Chrome
+teams.cloud.microsoft     com.google.Chrome
+teams.live.com            com.google.Chrome

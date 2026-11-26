@@ -13,7 +13,7 @@ export PATH="${KREW_ROOT:-$HOME/.krew}/bin:$PATH"
 export GOPATH=$HOME/.local/share/go
 export RUST_SRC_PATH="$(rustc --print sysroot)/lib/rustlib/src/rust/src"
 
-export BROWSER="zen"
+export BROWSER="xdg-open"
 export MAIL_CLIENT="thunderbird"
 export TERMINAL="ghostty"
 export EDITOR="nvim"
